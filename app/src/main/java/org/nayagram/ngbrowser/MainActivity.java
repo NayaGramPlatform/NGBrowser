@@ -1035,7 +1035,7 @@ public class MainActivity extends AppCompatActivity {
                                 .setMessage(
                                         "NayaGram Platform Official Browser\n\n" +
                                         "• Standalone Native Engine: Mozilla GeckoView 140 ESR (C++/Rust)\n" +
-                                        "• Upstream Core Sync: Brave-Core 1.102.39 / Chromium 159\n" +
+                                        "• Upstream Core Sync: Brave-Core 1.102.48 / Chromium 159\n" +
                                         "• Built-in Enhanced Tracking Protection & Total Cookie Isolation\n" +
                                         "• Version Code: 3578 (Android 16 / API 36 Ready · 16 KB Aligned)\n" +
                                         "• Package: org.nayagram.ngbrowser"

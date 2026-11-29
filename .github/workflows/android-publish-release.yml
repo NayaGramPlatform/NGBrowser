@@ -118,7 +118,7 @@ jobs:
             - **16 KB Page-Size Aligned** native libraries (`useLegacyPackaging = false`)
             - **Standalone Native Engine:** Mozilla GeckoView 140 ESR (C++/Rust)
             - **Enhanced History & Privacy:** Deduplicated searchable history, single-item delete, last-24h wipe, Strict NG Shields
-            - **Upstream Core Sync:** `brave/brave-core 1.102.39` (Chromium 159)
+            - **Upstream Core Sync:** `brave/brave-core 1.102.48` (Chromium 159)
 
             ### Download Assets
             - **`NGBrowser-v3.12.18-NG.aab`** — Google Play Store Multi-ABI Bundle (`arm64-v8a` + `armeabi-v7a` + `x86_64`, ~73 MB per-device delivery)
