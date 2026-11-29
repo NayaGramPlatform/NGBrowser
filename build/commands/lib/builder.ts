@@ -10,9 +10,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { type Command, InvalidArgumentError } from 'commander'
 import { isCI } from './ciDetect.ts'
-import { Config, setConfigInstance } from './config.ts'
+import config, { Config, setConfigInstance } from './config.ts'
 import * as Log from './log.ts'
 import rootDir from './rootDir.cjs'
+import util from './util.ts'
 import type { Builder, BuilderSpec } from './builderTypes.ts'
 import type { GclientTargets } from './syncTypes.ts'
 
@@ -33,6 +34,7 @@ const BUILDER_NAME_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/
 // spec in the builder database of the `brave_tests_builder_config` recipe
 // module's properties, as upstream's `chromium_tests_builder_config` has it.
 interface BuilderProperties {
+  '$brave_siso'?: { remote_jobs?: number; reapi_priority?: number }
   '$brave_tests_builder_config': {
     builder_config: {
       builder_db: {
@@ -43,6 +45,13 @@ interface BuilderProperties {
       }
     }
   }
+}
+
+// A builder's entry in its generated `targets/<builder_group>.json`, as
+// upstream's targets specs have it.
+interface TargetsSpec {
+  additional_compile_targets?: string[]
+  gtest_tests?: { name: string; test: string }[]
 }
 
 function readJson<T>(builderDir: string, file: string): T {
@@ -72,18 +81,44 @@ export function loadBuilder(name: string, dir = buildersDir): Builder {
     builderDir,
     'gn-args.json',
   )
+  const properties = readJson<BuilderProperties>(builderDir, 'properties.json')
+  const spec = readBuilderSpec(name, properties)
   return {
     name,
-    spec: readBuilderSpec(
-      name,
-      readJson<BuilderProperties>(builderDir, 'properties.json'),
-    ),
+    spec,
+    siso: {
+      remoteJobs: properties['$brave_siso']?.remote_jobs,
+      reapiPriority: properties['$brave_siso']?.reapi_priority,
+    },
     buildTarget: {
       targetOS: readGnTarget(name, gnArgs, 'target_os'),
       targetArch: readGnTarget(name, gnArgs, 'target_cpu'),
     },
-    targets: readJson<Builder['targets']>(builderDir, 'targets.json'),
+    isBraveOriginBranded: gnArgs?.is_brave_origin_branded === true,
+    compileTargets: readCompileTargets(name, builderDir, spec.builder_group),
   }
+}
+
+// The targets a builder compiles: the union of its tests' binaries and its
+// additional compile targets, sorted, as upstream's `TargetsConfig` has it.
+function readCompileTargets(
+  name: string,
+  builderDir: string,
+  builderGroup: string,
+): string[] {
+  const file = path.posix.join('targets', `${builderGroup}.json`)
+  const targetsSpec = readJson<Record<string, TargetsSpec>>(builderDir, file)[
+    name
+  ]
+  if (!targetsSpec) {
+    throw new Error(`builder ${name}: ${file} has no entry for it`)
+  }
+  return [
+    ...new Set([
+      ...(targetsSpec.additional_compile_targets ?? []),
+      ...(targetsSpec.gtest_tests ?? []).map(({ test }) => test),
+    ]),
+  ].sort()
 }
 
 function readBuilderSpec(
@@ -119,6 +154,22 @@ export function getBuilderGclientTargets(builder: Builder): GclientTargets {
   const { target_os: targetOSList, target_cpu: targetArchList } =
     builder.spec.gclient_config
   return { targetOSList, targetArchList }
+}
+
+// Runs `bots gen` for the builder: writes its build directory, with its
+// `args.gn` and the values of the secrets it declares, and runs `gn gen` in it.
+export async function runBotsGen(builder: Builder): Promise<void> {
+  await Log.progressScopeAsync(`bots gen ${builder.name}`, async () => {
+    util.run(
+      'vpython3',
+      [
+        path.join(config.braveCoreDir, 'infra', 'bots', 'bots.py'),
+        'gen',
+        builder.name,
+      ],
+      config.defaultOptions,
+    )
+  })
 }
 
 // Adds `--builder <name>`, which configures everything from the builder:

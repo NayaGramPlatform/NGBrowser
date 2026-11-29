@@ -13,13 +13,17 @@
 #include "base/functional/bind.h"
 #include "base/task/sequenced_task_runner.h"
 #include "brave/browser/ui/sidebar/sidebar_utils.h"
+#include "brave/browser/ui/tabs/brave_tab_strip_model.h"
+#include "brave/browser/ui/tabs/public/shared_pinned_tab_exclusion_marker.h"
 #include "brave/browser/ui/views/frame/split_view/brave_multi_contents_view.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/navigator/browser_navigator.h"
 #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+#include "chrome/browser/ui/tabs/tab_muted_utils.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/views/frame/contents_web_view.h"
 #include "components/embedder_support/user_agent_utils.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
@@ -115,24 +119,29 @@ void SidebarWebPanelController::OpenWebPanel(const SidebarItem& item,
   nav_params.tabstrip_index = 0;
   nav_params.tabstrip_add_types = AddTabTypes::ADD_PINNED;
 
+  // Always pre-create the WebContents, so the exclusion marker is attached
+  // before Navigate() inserts it into the tab strip. That insertion notifies
+  // TabStripModelObservers (e.g. SharedPinnedTabService) synchronously, so
+  // attaching the marker only afterwards would already be too late.
+  content::WebContents::CreateParams create_params(
+      browser_view_->browser()->GetProfile());
+  std::unique_ptr<content::WebContents> web_contents =
+      content::WebContents::Create(create_params);
+  SharedPinnedTabExclusionMarker::CreateForWebContents(web_contents.get());
+
+  content::NavigationController::LoadURLParams load_url_params(item.url);
+  load_url_params.transition_type = ui::PAGE_TRANSITION_TYPED;
   if (item.use_mobile_user_agent) {
-    content::WebContents::CreateParams create_params(
-        browser_view_->browser()->GetProfile());
-    std::unique_ptr<content::WebContents> web_contents =
-        content::WebContents::Create(create_params);
     web_contents->SetUserAgentOverride(BuildMobileUserAgentOverride(),
                                        /*override_in_new_tabs=*/false);
-
-    // Pre-create the WebContents so the mobile User-Agent override is applied
-    // before the initial navigation starts. Navigate() skips loading `url`
-    // when `contents_to_insert` is set, so start the load here.
-    content::NavigationController::LoadURLParams load_url_params(item.url);
-    load_url_params.transition_type = ui::PAGE_TRANSITION_TYPED;
     load_url_params.override_user_agent =
         content::NavigationController::UA_OVERRIDE_TRUE;
-    web_contents->GetController().LoadURLWithParams(load_url_params);
-    nav_params.contents_to_insert = std::move(web_contents);
   }
+
+  // Navigate() skips loading `url` when `contents_to_insert` is set, so start
+  // the load here.
+  web_contents->GetController().LoadURLWithParams(load_url_params);
+  nav_params.contents_to_insert = std::move(web_contents);
 
   Navigate(&nav_params);
   panel_contents_ = nav_params.navigated_or_inserted_contents.get();
@@ -158,6 +167,19 @@ void SidebarWebPanelController::ReapplyUserAgent(const SidebarItem& item) {
                                             : blink::UserAgentOverride(),
                                         /*override_in_new_tabs=*/false);
   controller.LoadOriginalRequestURL();
+}
+
+void SidebarWebPanelController::ToggleWebPanelAudioMute() {
+  if (!panel_contents_) {
+    return;
+  }
+
+  SetTabAudioMuted(panel_contents_, !panel_contents_->IsAudioMuted(),
+                   TabMutedReason::kAudioIndicator, std::string());
+}
+
+bool SidebarWebPanelController::IsWebPanelMuted() const {
+  return panel_contents_ && panel_contents_->IsAudioMuted();
 }
 
 void SidebarWebPanelController::CloseWebPanel(bool suppress_animations) {
@@ -260,9 +282,62 @@ const BraveMultiContentsView* SidebarWebPanelController::GetMultiContentsView()
 
 void SidebarWebPanelController::OnTabWillBeRemoved(tabs::TabInterface* tab,
                                                    int index) {
+  if (!HasPanelTab()) {
+    return;
+  }
+
   if (panel_contents_ == tab->GetContents()) {
     ClearPanelState();
+    return;
   }
+
+  // If the panel's tab isn't active, OnActiveTabChanged() already refreshes
+  // the main pane when needed.
+  // OnActveTabChanged() won't be called while the panel tab is active.
+  // And it results in main pane blank so we need to set web contents
+  // in OnTabRemoved() manually.
+  auto* tab_strip_model = browser_view_->browser()->GetTabStripModel();
+  if (tab_strip_model->GetActiveWebContents() != panel_contents_) {
+    return;
+  }
+
+  auto* multi_contents_view = GetMultiContentsView();
+  auto* main_view = multi_contents_view->GetMainContentsView();
+  if (main_view->web_contents() != tab->GetContents()) {
+    return;
+  }
+
+  if (tab->IsSplit() && multi_contents_view->IsInSplitView()) {
+    // |tab| is the split half currently in the main slot, about to be
+    // destroyed. BraveBrowserView::OnSplitTabChanged() will collapse the
+    // split next via MultiContentsView::CloseSplitView(), which just keeps
+    // whatever slot is "main" and discards the other one - it has no way
+    // to tell which half is closing. Left alone, that would keep |tab| and
+    // throw away the surviving half. Normally a closing active tab also
+    // changes TabStripModel's active tab, which triggers a real
+    // OnActiveTabChanged() that fixes this up afterward; here the active
+    // tab stays the panel's throughout, so that correction never runs.
+    // Flip the main slot to the surviving half now, before the collapse.
+    multi_contents_view->SwapMainContentsSlot();
+    return;
+  }
+
+  std::optional<int> new_index =
+      static_cast<BraveTabStripModel*>(tab_strip_model)
+          ->DetermineNewSelectedIndexExcluding(tab, panel_contents_);
+  content::WebContents* replacement = nullptr;
+  if (new_index.has_value()) {
+    // DetermineNewSelectedIndex() returns an index valid once |tab| has
+    // actually been removed - this fires before that removal, while
+    // |tab_strip_model| still has |tab| in it, so indices at or after
+    // |tab|'s current slot are still one higher than the returned value.
+    const int post_removal_index = new_index.value();
+    const int current_index = post_removal_index >= index
+                                  ? post_removal_index + 1
+                                  : post_removal_index;
+    replacement = tab_strip_model->GetWebContentsAt(current_index);
+  }
+  main_view->SetWebContents(replacement);
 }
 
 }  // namespace sidebar

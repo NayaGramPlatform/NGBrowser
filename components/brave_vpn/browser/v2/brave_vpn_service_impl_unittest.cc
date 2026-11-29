@@ -15,7 +15,9 @@
 #include "base/base64.h"
 #include "base/functional/bind.h"
 #include "base/json/json_reader.h"
+#include "base/strings/strcat.h"
 #include "base/task/thread_pool/thread_pool_instance.h"
+#include "base/test/bind.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
@@ -39,10 +41,13 @@
 #include "components/version_info/version_info.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/receiver.h"
+#include "net/http/http_status_code.h"
+#include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
 #include "services/network/test/test_url_loader_factory.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "url/gurl.h"
 
 #if BUILDFLAG(ENABLE_BRAVE_VPN_V2_APPS)
 #include "brave/components/brave_vpn/browser/v2/agent/test/fake_agent.h"
@@ -56,12 +61,26 @@ constexpr char kTestDomain[] = "vpn.brave.com";
 constexpr char kTestEnvironment[] = "unittest-env";
 #if !BUILDFLAG(IS_ANDROID)
 constexpr char kTestEmail[] = "test@example.com";
+
+// A region as the UI passes it to SetSelectedRegion(). Only the name reaches
+// the agent, so it is the only field set.
+mojom::RegionPtr MakeUiRegion(std::string name) {
+  auto region = mojom::Region::New();
+  region->name = std::move(name);
+  return region;
+}
 #else   // !BUILDFLAG(IS_ANDROID)
 constexpr char kTestPurchaseToken[] = "test-purchase-token";
 constexpr char kTestPackage[] = "com.brave.browser_nightly";
 constexpr char kTestProductId[] = "test-product-id";
 constexpr char kExpectedDefaultPackage[] = "com.brave.browser";
 constexpr char kExpectedDefaultProductId[] = "brave-firewall-vpn-premium";
+
+// A region list as the server sends it.
+constexpr char kServerRegionsJson[] = R"([
+  {"name": "eu-de", "name-pretty": "Germany"},
+  {"name": "na-usa", "name-pretty": "USA"}
+])";
 
 // The payload the Java side receives: base64 of a flat JSON dict. Returns
 // nullopt if either layer fails to decode, so a malformed payload fails the
@@ -78,8 +97,32 @@ std::optional<base::DictValue> DecodePurchaseToken(const std::string& encoded) {
 #if BUILDFLAG(ENABLE_BRAVE_VPN_V2_APPS)
 constexpr char kTestHostname[] = "us-east-1.example.com";
 
+// Region selections as the agent reports them. The conversion of the region
+// itself is covered by region_conversions_unittest.cc, so the regions here
+// carry only a name.
+mojom::VpnRegionPtr MakeAgentRegion(std::string name) {
+  auto region = mojom::VpnRegion::New();
+  region->name = std::move(name);
+  return region;
+}
+
+// A region the user picked.
+mojom::VpnRegionSelectionPtr MakePickedSelection(std::string name) {
+  return mojom::VpnRegionSelection::New(/*is_automatic=*/false,
+                                        MakeAgentRegion(std::move(name)));
+}
+
+// Automatic selection, resolved to |name| or unresolved if it's null.
+mojom::VpnRegionSelectionPtr MakeAutomaticSelection(
+    std::optional<std::string> name) {
+  return mojom::VpnRegionSelection::New(
+      /*is_automatic=*/true,
+      name ? MakeAgentRegion(std::move(*name)) : nullptr);
+}
+
 // Records the observer events the agent-driven flows depend on: connection
-// state changes, smart proxy routing changes and agent failures.
+// state changes, selected region changes, smart proxy routing changes and agent
+// failures.
 class ConnectionStateRecorder : public mojom::ServiceObserver {
  public:
   void Observe(mojom::ServiceHandler* service) {
@@ -87,7 +130,9 @@ class ConnectionStateRecorder : public mojom::ServiceObserver {
   }
 
   const std::vector<mojom::ConnectionState>& states() const { return states_; }
-
+  const std::vector<std::string>& selected_regions() const {
+    return selected_regions_;
+  }
   const std::vector<bool>& auto_reconnect_states() const {
     return auto_reconnect_states_;
   }
@@ -108,7 +153,11 @@ class ConnectionStateRecorder : public mojom::ServiceObserver {
   void OnPurchasedStateChanged(
       mojom::PurchasedState state,
       const std::optional<std::string>& description) override {}
-  void OnSelectedRegionChanged(mojom::RegionPtr region) override {}
+  void OnSelectedRegionChanged(mojom::RegionPtr region) override {
+    selected_regions_.push_back(region->is_automatic
+                                    ? base::StrCat({"auto(", region->name, ")"})
+                                    : region->name);
+  }
   void OnAutoReconnectStateChanged(bool enabled) override {
     auto_reconnect_states_.push_back(enabled);
   }
@@ -119,6 +168,7 @@ class ConnectionStateRecorder : public mojom::ServiceObserver {
 
  private:
   std::vector<mojom::ConnectionState> states_;
+  std::vector<std::string> selected_regions_;
   std::vector<bool> auto_reconnect_states_;
   std::vector<bool> smart_proxy_routing_states_;
   size_t agent_failures_ = 0;
@@ -176,11 +226,36 @@ class BraveVpnServiceImplTest : public testing::Test {
               value);
   }
 
+  std::vector<std::string> GetAllRegionNames() {
+    base::test::TestFuture<std::vector<mojom::RegionPtr>> future;
+    service_->GetAllRegions(future.GetCallback());
+    std::vector<std::string> names;
+    for (const auto& region : future.Take()) {
+      names.push_back(region->name);
+    }
+    return names;
+  }
+
 #if BUILDFLAG(IS_ANDROID)
   std::string GetPurchaseToken() {
     base::test::TestFuture<std::string> future;
     service_->GetPurchaseToken(future.GetCallback<const std::string&>());
     return future.Take();
+  }
+
+  // Answers every request with |body| and |status|. If |request_url| is set, it
+  // receives the URL of the last request.
+  void RespondToRequestsWith(std::string body,
+                             net::HttpStatusCode status,
+                             GURL* request_url = nullptr) {
+    url_loader_factory_.SetInterceptor(base::BindLambdaForTesting(
+        [this, body = std::move(body), status,
+         request_url](const network::ResourceRequest& request) {
+          if (request_url) {
+            *request_url = request.url;
+          }
+          url_loader_factory_.AddResponse(request.url.spec(), body, status);
+        }));
   }
 #else  // BUILDFLAG(IS_ANDROID)
   // (available, enabled)
@@ -214,18 +289,28 @@ class BraveVpnServiceImplTest : public testing::Test {
     return future.Take();
   }
 
+  mojom::RegionPtr GetSelectedRegion() {
+    base::test::TestFuture<mojom::RegionPtr> future;
+    service_->GetSelectedRegion(future.GetCallback());
+    return future.Take();
+  }
+
   // Calls every entry point that sends something to the agent.
   void CallEveryAgentAction() {
     service_->Connect();
     service_->Disconnect();
     service_->ToggleConnection();
     service_->ResetConnectionState();
+    service_->SetSelectedRegion(MakeUiRegion("de"));
+    service_->ClearSelectedRegion();
     service_->EnableAutoReconnect(true);
     service_->EnableSmartProxyRouting(true);
     service_->AllowLanTraffic(true);
   }
 
   void ExpectAgentSettingsUnavailable() {
+    EXPECT_THAT(GetAllRegionNames(), testing::IsEmpty());
+    EXPECT_TRUE(GetSelectedRegion().Equals(mojom::Region::New()));
     EXPECT_EQ(GetAutoReconnectState(), std::make_tuple(false, false));
     EXPECT_FALSE(GetSmartProxyRoutingState());
     EXPECT_EQ(GetAllowLanTraffic(), std::make_tuple(false, false));
@@ -270,6 +355,9 @@ class BraveVpnServiceImplTest : public testing::Test {
       mojom::VpnConnectionState state,
       std::optional<std::string> error_message = std::nullopt) {
     service_->OnConnectionStateChanged(state, error_message);
+  }
+  void ReportAgentRegionSelection(mojom::VpnRegionSelectionPtr selection) {
+    service_->OnRegionSelectionChanged(std::move(selection));
   }
   void ReportAgentAutoReconnectState(bool enabled) {
     service_->OnAutoReconnectStateChanged(enabled);
@@ -397,6 +485,9 @@ TEST_F(BraveVpnServiceImplTest, SafeDefaultsAfterShutdown) {
   CallEveryAgentAction();
   ExpectAgentSettingsUnavailable();
 #else   // !BUILDFLAG(IS_ANDROID)
+  // The API client is gone, so no request goes out.
+  EXPECT_THAT(GetAllRegionNames(), testing::IsEmpty());
+
   // The purchase token comes straight from the prefs, which outlive the
   // service, so this one keeps working rather than degrading to a default.
   {
@@ -463,6 +554,28 @@ TEST_F(BraveVpnServiceImplTest, PurchaseTokenReflectsPrefs) {
     EXPECT_THAT(*payload, base::test::DictionaryHasValue(
                               "subscription_id", base::Value(kTestProductId)));
   }
+}
+
+TEST_F(BraveVpnServiceImplTest, AllRegionsComeFromServer) {
+  CreateService();
+
+  GURL request_url;
+  RespondToRequestsWith(kServerRegionsJson, net::HTTP_OK, &request_url);
+
+  EXPECT_THAT(GetAllRegionNames(), testing::ElementsAre("eu-de", "na-usa"));
+  EXPECT_THAT(request_url.path(),
+              testing::EndsWith(
+                  base::StrCat({"/", mojom::kRegionPrecisionCityByCountry})));
+}
+
+TEST_F(BraveVpnServiceImplTest, AllRegionsAreEmptyWhenFetchFails) {
+  CreateService();
+
+  RespondToRequestsWith(kServerRegionsJson, net::HTTP_INTERNAL_SERVER_ERROR);
+  EXPECT_THAT(GetAllRegionNames(), testing::IsEmpty());
+
+  RespondToRequestsWith("not json", net::HTTP_OK);
+  EXPECT_THAT(GetAllRegionNames(), testing::IsEmpty());
 }
 
 #else  // BUILDFLAG(IS_ANDROID)
@@ -927,6 +1040,7 @@ TEST_F(BraveVpnServiceImplTest, AgentReportedSettingsLiveWithSession) {
   // A live session alone makes auto-reconnect available.
   EXPECT_EQ(GetAutoReconnectState(), std::make_tuple(true, false));
 
+  ReportAgentRegionSelection(MakePickedSelection("de"));
   ReportAgentAutoReconnectState(true);
   ReportAgentSmartProxyRoutingState(true);
   ReportAgentAllowLanTrafficState(/*available=*/true, /*enabled=*/false);
@@ -935,7 +1049,11 @@ TEST_F(BraveVpnServiceImplTest, AgentReportedSettingsLiveWithSession) {
   EXPECT_TRUE(GetSmartProxyRoutingState());
   EXPECT_EQ(GetAllowLanTraffic(), std::make_tuple(true, false));
   EXPECT_EQ(std::get<2>(GetSupportData()), kTestHostname);
-
+  {
+    const mojom::RegionPtr region = GetSelectedRegion();
+    ASSERT_TRUE(region);
+    EXPECT_EQ(region->name, "de");
+  }
   NotifyAgentDisconnected();
   ExpectAgentSettingsUnavailable();
 }
@@ -977,6 +1095,8 @@ TEST_F(BraveVpnServiceImplTest, AgentActionsReachAgent) {
   service_->Connect();
   service_->Disconnect();
   service_->ResetConnectionState();
+  service_->SetSelectedRegion(MakeUiRegion("de"));
+  service_->ClearSelectedRegion();
   service_->EnableAutoReconnect(true);
   service_->EnableSmartProxyRouting(true);
   service_->AllowLanTraffic(false);
@@ -984,10 +1104,10 @@ TEST_F(BraveVpnServiceImplTest, AgentActionsReachAgent) {
 
   EXPECT_THAT(
       fake_agent_.browser_host_calls(),
-      testing::ElementsAre("Connect", "Disconnect", "ResetConnectionState",
-                           "SetAutoReconnectState(true)",
-                           "SetSmartProxyRoutingState(true)",
-                           "SetAllowLanTrafficState(false)"));
+      testing::ElementsAre(
+          "Connect", "Disconnect", "ResetConnectionState", "SelectRegion(de)",
+          "SelectRegionAutomatically", "SetAutoReconnectState(true)",
+          "SetSmartProxyRoutingState(true)", "SetAllowLanTrafficState(false)"));
 }
 
 // Toggling stops a tunnel that is up or on its way up, and starts one
@@ -1024,6 +1144,127 @@ TEST_F(BraveVpnServiceImplTest, AgentActionsNeedAnnouncedSession) {
   fake_agent_.FlushBrowserHostForTesting();
 
   EXPECT_THAT(fake_agent_.browser_host_calls(), testing::IsEmpty());
+}
+
+// A session exists before the agent's first report arrives, and the UI can ask
+// in between. The answer has to be an empty region.
+TEST_F(BraveVpnServiceImplTest, SelectedRegionIsEmptyBeforeFirstReport) {
+  CreateService();
+  NotifyAgentConnected();
+
+  EXPECT_TRUE(GetSelectedRegion().Equals(mojom::Region::New()));
+}
+
+TEST_F(BraveVpnServiceImplTest, AgentReportedRegionSelectionIsPublished) {
+  CreateService();
+  NotifyAgentConnected();
+
+  ReportAgentRegionSelection(MakePickedSelection("de"));
+  mojom::RegionPtr region = GetSelectedRegion();
+  ASSERT_TRUE(region);
+  EXPECT_EQ(region->name, "de");
+  EXPECT_FALSE(region->is_automatic);
+
+  ReportAgentRegionSelection(MakeAutomaticSelection("us"));
+  region = GetSelectedRegion();
+  ASSERT_TRUE(region);
+  EXPECT_EQ(region->name, "us");
+  EXPECT_TRUE(region->is_automatic);
+
+  // Not resolved yet: an empty region that is still automatic.
+  ReportAgentRegionSelection(MakeAutomaticSelection(std::nullopt));
+  region = GetSelectedRegion();
+  ASSERT_TRUE(region);
+  EXPECT_TRUE(region->name.empty());
+  EXPECT_TRUE(region->is_automatic);
+}
+
+TEST_F(BraveVpnServiceImplTest, RegionSelectionChangesNotifyObservers) {
+  CreateService();
+  ConnectionStateRecorder recorder;
+  recorder.Observe(service_.get());
+  NotifyAgentConnected();
+
+  ReportAgentRegionSelection(MakePickedSelection("de"));
+  ReportAgentRegionSelection(MakePickedSelection("de"));
+  ReportAgentRegionSelection(MakeAutomaticSelection("de"));
+  ReportAgentRegionSelection(MakeAutomaticSelection(std::nullopt));
+  ReportAgentRegionSelection(MakeAutomaticSelection(std::nullopt));
+  recorder.FlushForTesting();
+
+  EXPECT_THAT(recorder.selected_regions(),
+              testing::ElementsAre("de", "auto(de)", "auto()"));
+}
+
+// Selecting a region is a request: the agent may fall back to automatic
+// selection instead, so what the service shows changes only when the agent
+// reports the outcome.
+TEST_F(BraveVpnServiceImplTest, SelectingRegionWaitsForAgentReport) {
+  CreateService();
+  ASSERT_NO_FATAL_FAILURE(StartAgentSession());
+
+  service_->SetSelectedRegion(MakeUiRegion("de"));
+  fake_agent_.FlushBrowserHostForTesting();
+  ASSERT_THAT(fake_agent_.browser_host_calls(),
+              testing::ElementsAre("SelectRegion(de)"));
+
+  EXPECT_TRUE(GetSelectedRegion().Equals(mojom::Region::New()));
+}
+
+// End to end, through the real client: selections cross the pipe and reach the
+// UI, including an unresolved automatic one, whose region is null.
+TEST_F(BraveVpnServiceImplTest, AgentRegionSelectionReachesObservers) {
+  CreateService();
+  ConnectionStateRecorder recorder;
+  recorder.Observe(service_.get());
+  ASSERT_NO_FATAL_FAILURE(StartAgentSession());
+
+  fake_agent_.browser_endpoint()->OnRegionSelectionChanged(
+      MakeAutomaticSelection(std::nullopt));
+  fake_agent_.browser_endpoint()->OnRegionSelectionChanged(
+      MakePickedSelection("de"));
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return recorder.selected_regions().size() >= 2u;
+  })) << "the agent's selections never reached the observer";
+
+  EXPECT_THAT(recorder.selected_regions(),
+              testing::ElementsAre("auto()", "de"));
+  const mojom::RegionPtr region = GetSelectedRegion();
+  ASSERT_TRUE(region);
+  EXPECT_EQ(region->name, "de");
+  EXPECT_FALSE(region->is_automatic);
+}
+
+TEST_F(BraveVpnServiceImplTest, AllRegionsComeFromAgent) {
+  CreateService();
+  ASSERT_NO_FATAL_FAILURE(StartAgentSession());
+
+  std::vector<mojom::VpnRegionPtr> agent_regions;
+  agent_regions.push_back(MakeAgentRegion("us"));
+  agent_regions.push_back(MakeAgentRegion("de"));
+  fake_agent_.set_all_regions(std::move(agent_regions));
+
+  EXPECT_THAT(GetAllRegionNames(), testing::ElementsAre("us", "de"));
+}
+
+// A request the agent never answers still gets a reply once the agent goes
+// away, so the UI isn't left waiting.
+TEST_F(BraveVpnServiceImplTest, AllRegionsAreEmptyIfAgentExitsBeforeReplying) {
+  CreateService();
+  ASSERT_NO_FATAL_FAILURE(StartAgentSession());
+
+  fake_agent_.set_all_regions(std::nullopt);
+
+  base::test::TestFuture<std::vector<mojom::RegionPtr>> future;
+  service_->GetAllRegions(future.GetCallback());
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return fake_agent_.has_held_get_all_regions_request();
+  })) << "the fake agent was never asked for regions";
+
+  fake_agent_.set_transport_fails(true);
+  fake_agent_.CloseAllConnections();
+
+  EXPECT_TRUE(future.Take().empty());
 }
 
 #endif  // BUILDFLAG(ENABLE_BRAVE_VPN_V2_APPS)

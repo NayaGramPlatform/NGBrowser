@@ -90,7 +90,9 @@ describe('with --builder', () => {
       },
     },
     buildTarget: { targetOS: 'android', targetArch: 'arm64' },
-    targets: { compile: [], tests: [] },
+    isBraveOriginBranded: false,
+    siso: {},
+    compileTargets: [],
   }
 
   afterEach(() => {
@@ -128,16 +130,19 @@ describe('with --builder', () => {
           use_brave_hermetic_toolchain: true,
         },
       },
+      isBraveOriginBranded: true,
     }
     const release = mockConfig({}, releaseBuilder)
     expect(release.isBraveReleaseBuild()).toBe(true)
     expect(release.ignorePatchVersionNumber).toBe(false)
     expect(release.useBraveHermeticToolchain).toBe(true)
+    expect(release.isBraveOriginBranded).toBe(true)
     expect(release.gclientGlobalVars).toEqual({ a: 1 })
 
     // Not from rbe_service, whatever service it names.
     const plain = mockConfig({ rbe_service: 'rbe.ba.brave.com:443' }, builder)
     expect(plain.useBraveHermeticToolchain).toBe(false)
+    expect(plain.isBraveOriginBranded).toBe(false)
     expect(plain.gclientGlobalVars).toEqual({})
   })
 
@@ -172,6 +177,23 @@ describe('with --builder', () => {
       reapi_backend_config_path: 'google.star',
       reapi_instance: 'default',
     })
+  })
+
+  it('takes its remote jobs and priority from the builder', () => {
+    const installed = mockConfig(
+      {},
+      { ...builder, siso: { remoteJobs: 1440, reapiPriority: 2 } },
+    )
+    expect(installed.remoteJobsLimit).toBe(1440)
+    expect(installed.reapiPriority).toBe(2)
+  })
+
+  it('leaves the priority to the service when the builder sets none', () => {
+    expect(mockConfig({}, builder).reapiPriority).toBeUndefined()
+  })
+
+  it('leaves remote jobs unset when the builder sets none', () => {
+    expect(mockConfig({}, builder).remoteJobsLimit).toBeUndefined()
   })
 
   it('takes the git cache from the environment', () => {

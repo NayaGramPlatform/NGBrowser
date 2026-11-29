@@ -1136,6 +1136,7 @@ test("brave_browser_tests") {
     "//brave/components/brave_perf_predictor/common",
     "//brave/components/brave_referrals/browser",
     "//brave/components/brave_rewards/core",
+    "//brave/components/commander/common/buildflags",
     "//brave/components/email_aliases/buildflags",
     "//brave/components/extension_malware_blocklist/browser",
     "//brave/components/extension_malware_blocklist/common",
@@ -1342,6 +1343,7 @@ test("brave_browser_tests") {
     deps += [
       "//brave/browser/profile_resetter",
       "//brave/browser/workspaces",
+      "//chrome/browser/devtools:test_support",
       "//chrome/browser/profile_resetter:profile_resetter_test_base",
       "//chrome/browser/ui:browser_tabstrip",
       "//chrome/browser/ui:browser_window_header",
@@ -1680,7 +1682,10 @@ test("brave_browser_tests") {
   }
 
   if (enable_commander) {
-    deps += [ "//brave/browser/ui/commander:browser_tests" ]
+    deps += [
+      "//brave/browser/ui/commander:browser_tests",
+      "//brave/components/commander/common",
+    ]
   }
 
   if (enable_request_otr) {
@@ -1829,6 +1834,7 @@ if (is_android) {
       "//brave/android/javatests/org/chromium/chrome/browser/settings/BraveTabsAndTabGroupsSettingsTest.java",
       "//brave/android/javatests/org/chromium/chrome/browser/settings/search/BraveAppearanceSearchIndexTest.java",
       "//brave/android/javatests/org/chromium/chrome/browser/settings/search/BraveAutofillOptionsSearchIndexTest.java",
+      "//brave/android/javatests/org/chromium/chrome/browser/settings/search/BraveMainSettingsSearchIndexTest.java",
       "//brave/android/javatests/org/chromium/chrome/browser/sync/BraveManageSyncSettingsTest.java",
       "//brave/android/javatests/org/chromium/chrome/browser/toolbar/BraveBottomBarToolbarTest.java",
       "//brave/android/javatests/org/chromium/chrome/browser/toolbar/BraveToolbarManagerTest.java",
